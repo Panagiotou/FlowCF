@@ -1,12 +1,8 @@
 # FlowCF: Sparse Counterfactual Explanations for Mixed-Type Tabular Data using Flow Matching
 
-Code to reproduce the tabular experiments of the paper: Tables 3 and 4, i.e. FlowCF
-and the six baselines on the six datasets of Table 2, scored with the metrics of
-Section 4.4. (The qualitative CelebA-HQ experiment of Section 5.2 is not included.)
-
-This bundle includes the **multi-head** transport of Section 3.1. `--flowcf_heads 1`
-(the default) is the published single-head model and is bitwise identical to it;
-`--flowcf_heads 8` is the adopted multi-head configuration.
+Code to reproduce the experiments of the paper: FlowCF and the six baselines on the
+six datasets of Table 2, scored with the metrics of Section 4.4 and reported in
+Tables 3 and 4.
 
 ## Setup
 
@@ -59,10 +55,8 @@ averages those rows.
 `--methods flowcf,dicoflex` restricts the run to a subset, and `--mode evaluate`
 re-scores counterfactuals that already exist.
 
-### Seeds
-
 Every reported number is the mean over three seeds. `--seed` is threaded through
-factual selection and every method:
+factual selection, the black box, and every method:
 
 ```bash
 for s in 42 43 44; do
@@ -70,35 +64,6 @@ for s in 42 43 44; do
       --seed "$s" --save_path counterfactual_results/seed"$s"
 done
 ```
-
-### Multi-head (Section 3.1)
-
-`--flowcf_heads H` sets the number of winner-takes-all transport heads. `H = 1` is
-the published single-head FlowCF; `H = 8` is the adopted configuration, which also
-drops `lambda_drift` from 0.05 to 0.01 automatically (override with
-`--flowcf_anchor`):
-
-```bash
-# published single-head
-python run_benchmark.py --dataname adult --methods flowcf --seed 42
-
-# multi-head
-python run_benchmark.py --dataname adult --methods flowcf --seed 42 --flowcf_heads 8
-```
-
-At `H > 1` the operator emits H candidate transports from one shared backbone
-evaluation, each is gated separately, and the one the **frozen surrogate** scores
-highest is returned. The black box is still never called at explanation time.
-
-### Tests
-
-```bash
-python tests_multihead.py
-```
-
-49 checks over output shapes, `H = 1` bitwise equivalence with the published model,
-winner-takes-all assignment, per-head gradients, exact gate freeze semantics,
-surrogate-only selection, and all-categorical data at `H > 1`.
 
 Individual steps can also be run on their own:
 
@@ -112,20 +77,30 @@ python main.py --dataname adult --method flowcf   --mode evaluate --num_samples 
 with `--method` one of `flowcf`, `wachter`, `dice`, `revise`, `cchvae`, `tabcf`,
 `dicoflex`.
 
+## Tests
+
+```bash
+python tests_multihead.py
+```
+
+49 checks over the output shapes of the mixed flow operator, the winner-takes-all
+assignment, per-head gradient flow, the exact freeze semantics of the gate,
+surrogate-only candidate selection, and all-categorical data.
+
 ## Code
 
 | File | Contents |
 | --- | --- |
 | `flowcf.py` | **Our method.** The mixed flow operator, the gate, and the three training steps of Section 3. Self-contained and black-box agnostic. |
-| `multihead.py` | **Multi-head Step 1.** Winner-takes-all transport, per-head statistics, and the surrogate-only candidate selection of the Inference paragraph. |
-| `multihead_gate.py` | **Multi-head Steps 2 and 3.** The head-conditioned gate `G(x, delta_h)`, per-head movement cost, and the per-head drift term. |
-| `tests_multihead.py` | The multi-head test suite (49 checks). |
+| `multihead.py` | Step 1: the winner-takes-all transport of Section 3.1, and the surrogate-only candidate selection used at inference. |
+| `multihead_gate.py` | Steps 2 and 3: the head-conditioned gate `G(x, delta_h)`, the movement cost, and the drift term. |
+| `tests_multihead.py` | Test suite. |
 | `baselines/flowcf/sample.py` | Wires FlowCF to the benchmark: the hyperparameters of Section 4.1, in one configuration for all datasets. |
 | `black_box.py` | The shared black box every method explains. |
 | `evaluate.py` | The metrics of Section 4.4 (validity, sparsity per feature type, numerical proximity). |
 | `main.py` | Single entry point: train / sample / evaluate. |
 | `run_benchmark.py` | Runs every method on a dataset and collects the results table. |
-|  `download_dataset.py`, `process_dataset.py`, `utils_train.py`, `data_encoding.py` | Dataset download, splitting and encoding. |
+| `download_dataset.py`, `process_dataset.py`, `utils_train.py`, `data_encoding.py` | Dataset download, splitting and encoding. |
 | `baselines/<name>/sample.py` | Adapters that run each baseline against the same black box and factuals and write counterfactuals in the same format. |
 
 The method reads its input as a `col_spec` (one entry per column: continuous, or
@@ -134,9 +109,12 @@ training rows. It never queries the black box at explanation time, and never see
 its gradients, probabilities or parameters: `flowcf.train_surrogate` fits the
 surrogate of Eq. 2 on those predicted labels alone.
 
-The three steps map onto `flowcf.train_transport` (Section 3.1),
-`flowcf.train_gate` (Section 3.2) and `flowcf.train_joint` (Section 3.3);
-`flowcf.generate` is inference under Eq. 3 with the gate binarised.
+The three steps map onto `multihead.train_phase1_multihead` (Section 3.1),
+`multihead_gate.train_head_gate` (Section 3.2) and
+`multihead_gate.train_joint_multihead` (Section 3.3). At inference,
+`multihead_gate.sample_head_gated` produces the `H` gated candidates in one batched
+evaluation and `multihead.select_heads` returns the one the frozen surrogate scores
+highest.
 
 ## Hyperparameters
 
@@ -148,18 +126,16 @@ FlowCF uses one configuration for every dataset, with no per-dataset tuning
 | d_S | `SURROGATE_HIDDEN` x `SURROGATE_LAYERS` | 256 x 4 |
 | d_F | `FLOW_HIDDEN` x `FLOW_LAYERS` | 128 x 3 |
 | K | `K_KNN` | 10 |
+| H | `HEADS` | 8 |
 | lambda_cat | `LAMBDA_CAT` | 1.0 |
 | lambda_val | `LAMBDA_VAL` | 2.0 |
 | lambda_sparse | `LAMBDA_SPARSE` | 0.3 |
 | lambda_prox | `LAMBDA_PROX` | 0.375 |
-| lambda_drift | `LAMBDA_DRIFT` | 0.05 (H = 1) |
-| lambda_drift | `LAMBDA_DRIFT_MULTIHEAD` | 0.01 (H > 1) |
-| H | `HEADS` / `--flowcf_heads` | 1 published, 8 multi-head |
+| lambda_drift | `LAMBDA_DRIFT_MULTIHEAD` | 0.01 |
 | T | `GATE_TEMP` | 0.2 |
 
-`H` is the only hyperparameter multi-head adds. Everything else is reused, with
-`lambda_drift` taking a smaller value at `H > 1` because the heads need more freedom
-to separate in Step 3 than a single transport does.
+Each can be overridden from the command line: `--flowcf_heads`, `--flowcf_anchor`
+(lambda_drift) and `--flowcf_lambda_val`.
 
 ## Third-party code
 

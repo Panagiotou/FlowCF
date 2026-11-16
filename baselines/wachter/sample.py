@@ -21,7 +21,7 @@ import sys
 
 from utils_train import preprocess, TabularDataset, get_name_form_args
 
-from black_box import BBMLPCLF
+from black_box import BBMLPCLF, blackbox_path
 from data_utils import get_input_generate
 import numpy as np
 import pandas as pd
@@ -41,14 +41,14 @@ import yaml
 # Custom black-box models need to inherit from
 # the MLModel interface
 class MyOwnModel(MLModel):
-    def __init__(self, data, data_dir, info, input_shape=66, device="cpu", encoding_method="OneHot"):
+    def __init__(self, data, data_dir, info, input_shape=66, device="cpu", encoding_method="OneHot", seed=None):
         super().__init__(data)
         # The constructor can be used to load or build an
         # arbitrary black-box-model
 
         if encoding_method=="OneHot":
             loaded_black_box_clf = BBMLPCLF(input_shape).to(device)
-            model_filename = f'{data_dir}/black_box_mlp.pkl'
+            model_filename = blackbox_path(data_dir, seed)
         else:
             input_shape = 64
             loaded_black_box_clf = BBMLPCLF(input_shape).to(device)
@@ -167,7 +167,7 @@ def main(args):
 
     input_shape = X_num_cat_ohe[0].shape[-1]
 
-    model = MyOwnModel(dataset, data_dir, info, input_shape=input_shape, device=args.device, encoding_method=encoding_method)
+    model = MyOwnModel(dataset, data_dir, info, input_shape=input_shape, device=args.device, encoding_method=encoding_method, seed=getattr(args, "seed", None))
 
     with open("baselines/CARLA/experimental_setup.yaml", "r") as f:
         setup_catalog = yaml.safe_load(f)

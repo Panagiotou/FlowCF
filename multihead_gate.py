@@ -120,7 +120,7 @@ def apply_head_gate(x0c, x0k, v, logits, gates, col_spec, hard=None,
 
 def head_movement_cost(gc, v, gk, probs, orig_oh, cont_sd):
     """Per-head, per-row symmetric movement cost (B,H) -- the multi-head form of
-    mixed_dtcfflow.movement_cost, same pricing for both feature types."""
+    the single-head movement cost, same pricing for both feature types."""
     total = None
     if v is not None and gc.shape[-1] > 0:
         total = ((gc * v) / cont_sd).abs().sum(-1)
@@ -250,9 +250,13 @@ def sample_head_gated(model, gate, X0_raw, col_spec, gate_thr=0.5, temp=None,
     x0c, x0k = _to_tensor(X0c, X0k_oh)
     _, _, v, logits = _endpoint_at_zero(model, x0c, x0k)
     probs = [F.softmax(l, -1) for l in logits]
-    temp = temp if temp is not None else getattr(gate, "_infer_temp", 0.2)
-
-    mask = (torch.sigmoid(gate(x0c, x0k, v, probs) / temp) > gate_thr).float()
+    if gate is None:
+        # Step-1-only ablation (Appendix C.4): every feature open, through the same
+        # code path as a real gate, so the ablation arms differ by the gate alone.
+        mask = torch.ones(x0c.shape[0], model.num_heads, len(col_spec), device=DEVICE)
+    else:
+        temp = temp if temp is not None else getattr(gate, "_infer_temp", 0.2)
+        mask = (torch.sigmoid(gate(x0c, x0k, v, probs) / temp) > gate_thr).float()
     imm = immutable_mask if immutable_mask is not None else getattr(gate, "_immutable", None)
     if imm is not None:
         mask = mask * torch.tensor(1.0 - np.asarray(imm, np.float32), device=DEVICE)

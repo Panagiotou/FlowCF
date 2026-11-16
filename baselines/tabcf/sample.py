@@ -20,7 +20,7 @@ from tqdm import tqdm
 
 from utils_train import preprocess, TabularDataset, get_name_form_args
 
-from black_box import BBMLPCLF
+from black_box import BBMLPCLF, blackbox_path
 from baselines.tabcf.latent_utils import get_input_generate, recover_data, split_num_cat_target
 import numpy as np
 import pandas as pd
@@ -334,7 +334,7 @@ def main(args):
     start_time = time.time()
 
 
-    model_filename = f'{data_dir}/black_box_mlp.pkl'
+    model_filename = blackbox_path(data_dir, getattr(args, "seed", None))
 
         
     input_shape = len(info["num_col_idx"]) + len(info["cat_col_idx"])

@@ -21,7 +21,7 @@ import sys
 
 from utils_train import preprocess, TabularDataset, get_name_form_args
 
-from black_box import BBMLPCLF
+from black_box import BBMLPCLF, blackbox_path
 from data_utils import get_input_generate
 import numpy as np
 import pandas as pd
@@ -88,7 +88,7 @@ def main(args):
     target_class = info["target_class"]
     negative_class = info["negative_class"]
 
-    model_filename = f'{data_dir}/black_box_mlp.pkl'
+    model_filename = blackbox_path(data_dir, getattr(args, "seed", None))
 
     # input_shape = len(info["num_col_idx"]) + len(info["cat_col_idx"])
 

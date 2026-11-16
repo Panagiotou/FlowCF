@@ -46,7 +46,7 @@ from tqdm import tqdm
 import dice_ml
 
 from utils_train import preprocess
-from black_box import BBMLPCLF
+from black_box import BBMLPCLF, blackbox_path
 
 warnings.filterwarnings("ignore")
 
@@ -70,6 +70,7 @@ from counterfactuals.datasets.generic_counterfactual import (
 logging.getLogger("counterfactual").setLevel(logging.WARNING)
 
 # ── Paper hyperparameters (DiCoFlex Appendix E.1) ───────────────────────────────
+SEED = 42          # overridden from --seed in main()
 N_NEAREST = 32
 NUM_EPOCHS = 1000
 PATIENCE = 300
@@ -133,7 +134,7 @@ class _DiCoFlexPreprocessor:
                                       unknown_value=-1)
         self.ohe = OneHotEncoder(sparse_output=False, handle_unknown="ignore")
         self.qt = QuantileTransformer(output_distribution="normal",
-                                      n_quantiles=1000, random_state=42)
+                                      n_quantiles=1000, random_state=SEED)
         self._cat_slices = []
         self._cat_sizes = []
 
@@ -203,6 +204,8 @@ class _DiCoFlexPreprocessor:
 
 
 def main(args):
+    global SEED
+    SEED = getattr(args, "seed", SEED)
     dataname = args.dataname
     data_dir = f"data/{dataname}"
     device = args.device
@@ -242,7 +245,7 @@ def main(args):
         cat_encoding="one-hot", num_encoding="minmax")
     input_shape = X_num_cat_ohe[0].shape[-1]
 
-    model_filename = f"{data_dir}/black_box_mlp.pkl"
+    model_filename = blackbox_path(data_dir, getattr(args, "seed", None))
 
     black_box = BBMLPCLF(input_shape).to(device)
     black_box.load_state_dict(torch.load(model_filename))

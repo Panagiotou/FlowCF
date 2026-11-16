@@ -9,7 +9,9 @@
 """
 
 import argparse
+import random
 
+import numpy as np
 import torch
 
 
@@ -29,7 +31,7 @@ def get_args():
     parser.add_argument('--dataname', type=str, default='adult', help='Dataset name.')
     parser.add_argument('--method', type=str, default='flowcf',
                         help='flowcf | tabcf | dicoflex | wachter | dice | revise | cchvae '
-                             '| blackbox | vae')
+                             '| nice | blackbox | vae')
     parser.add_argument('--mode', type=str, default='sample', help='train | sample | evaluate.')
     parser.add_argument('--num_samples', type=int, default=1000,
                         help='Factual instances to explain (-1 = all).')
@@ -72,17 +74,46 @@ def get_args():
 
     # Reproducibility and FlowCF multi-head (Section 3.1).
     parser.add_argument('--seed', type=int, default=42,
-                        help='Seed for FlowCF and for factual selection. The paper '
-                             'reports the mean over seeds 42, 43 and 44.')
-    parser.add_argument('--flowcf_heads', type=int, default=1,
+                        help='Seed for every method and for the black box (each seed '
+                             'trains its own). The paper reports the mean over seeds '
+                             '42, 43 and 44.')
+    parser.add_argument('--flowcf_heads', type=int, default=8,
                         help='[flowcf] H, the number of winner-takes-all transport '
-                             'heads. 1 = published single-head FlowCF; 8 = adopted '
-                             'multi-head configuration.')
+                             'heads (default 8, the paper; 1 = single head).')
     parser.add_argument('--flowcf_anchor', type=float, default=None,
                         help='[flowcf] lambda_drift of Step 3. Default: 0.05 when '
                              'H=1, 0.01 when H>1.')
     parser.add_argument('--flowcf_lambda_val', type=float, default=None,
                         help='[flowcf] lambda_val of Step 1 (default 2.0).')
+
+    # FlowCF ablation and sensitivity (Appendix C.4, C.5). Defaults = the paper's model.
+    parser.add_argument('--flowcf_steps', type=str, default='full',
+                        choices=['dense', 'frozen', 'full'],
+                        help='[flowcf] training steps kept: dense = Step 1 only (no '
+                             'gate), frozen = Steps 1-2, full = Steps 1-3 (default).')
+    parser.add_argument('--flowcf_pairing', type=str, default='knn',
+                        choices=['knn', 'random'],
+                        help='[flowcf] K nearest target-class neighbours (default) or '
+                             'K random target-class instances per factual.')
+    parser.add_argument('--flowcf_k', type=int, default=None,
+                        help='[flowcf] K, partners per factual (default 10).')
+    parser.add_argument('--flowcf_lambda_sparse', type=float, default=None,
+                        help='[flowcf] lambda_sparse (default 0.3).')
+    parser.add_argument('--flowcf_lambda_prox', type=float, default=None,
+                        help='[flowcf] lambda_prox (default 0.375).')
+    parser.add_argument('--flowcf_tag', type=str, default='',
+                        help='[flowcf] results subfolder for a non-default configuration, '
+                             'e.g. FlowCF/<tag>/1000_samples (empty = FlowCF/).')
+
+    # NICE (Brughmans et al.), Section 4.3 and Appendix C.3.
+    parser.add_argument('--nice_scorer', type=str, default='blackbox',
+                        choices=['blackbox', 'surrogate'],
+                        help='[nice] scores NICE searches on: the black box (NICE as '
+                             'published, default) or FlowCF\'s surrogate S (label-only '
+                             'access, Appendix C.3).')
+    parser.add_argument('--nice_optimization', type=str, default='sparsity',
+                        choices=['sparsity', 'proximity', 'none'],
+                        help='[nice] NICE variant (default sparsity).')
 
     return parser.parse_args()
 
@@ -105,4 +136,10 @@ def execute_function(method, mode):
 if __name__ == '__main__':
     args = get_args()
     args.device = f'cuda:{args.gpu}' if torch.cuda.is_available() else 'cpu'
+    # Each (method, mode) runs in its own process, so seeding here covers whatever a
+    # method draws from random / numpy / torch.
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     execute_function(args.method, args.mode)(args)

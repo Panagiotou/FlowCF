@@ -21,9 +21,25 @@ import pandas as pd
 from evaluate import METHOD_FOLDERS, results_dir
 
 # Ours first, then the baselines in the order of Table 4.
-DEFAULT_ORDER = ["flowcf", "wachter", "dice", "revise", "cchvae", "tabcf", "dicoflex"]
+DEFAULT_ORDER = ["flowcf", "wachter", "dice", "revise", "cchvae", "tabcf", "dicoflex", "nice"]
+
+# Method options forwarded to main.py when set (see main.py for their meaning).
+PASS_THROUGH = {
+    "flowcf": ["flowcf_heads", "flowcf_anchor", "flowcf_lambda_val", "flowcf_steps",
+               "flowcf_pairing", "flowcf_k", "flowcf_lambda_sparse", "flowcf_lambda_prox",
+               "flowcf_tag"],
+    "nice": ["nice_scorer", "nice_optimization"],
+}
 
 COLUMNS = ["Validity ↑", "Sparsity Cat ↓", "Sparsity Num ↓", "Prox Num ↓"]
+
+
+def _method_args(args):
+    """args as main.py sees them, so results_dir finds the same folder."""
+    a = argparse.Namespace(**vars(args))
+    a.nice_scorer = a.nice_scorer or "blackbox"
+    a.nice_optimization = a.nice_optimization or "sparsity"
+    return a
 
 
 def run_step(method, mode, args, log_path):
@@ -35,12 +51,10 @@ def run_step(method, mode, args, log_path):
            "--gpu", str(args.gpu),
            "--save_path", args.save_path,
            "--seed", str(args.seed)]
-    if method == "flowcf":
-        cmd += ["--flowcf_heads", str(args.flowcf_heads)]
-        if args.flowcf_anchor is not None:
-            cmd += ["--flowcf_anchor", str(args.flowcf_anchor)]
-        if args.flowcf_lambda_val is not None:
-            cmd += ["--flowcf_lambda_val", str(args.flowcf_lambda_val)]
+    for name in PASS_THROUGH.get(method, []):
+        value = getattr(args, name)
+        if value is not None and value != "":
+            cmd += [f"--{name}", str(value)]
     start = time.time()
     with open(log_path, "a") as log:
         log.write(f"\n{'=' * 70}\n$ {' '.join(cmd)}\n{'=' * 70}\n")
@@ -64,13 +78,27 @@ def main():
     parser.add_argument("--seed", type=int, default=42,
                         help="Seed passed to every method. The paper reports the "
                              "mean over seeds 42, 43 and 44.")
-    parser.add_argument("--flowcf_heads", type=int, default=1,
-                        help="FlowCF head count H. 1 = published single-head, "
-                             "8 = adopted multi-head configuration.")
+    parser.add_argument("--flowcf_heads", type=int, default=8,
+                        help="FlowCF head count H (default 8, the paper; 1 = single head).")
     parser.add_argument("--flowcf_anchor", type=float, default=None,
                         help="FlowCF lambda_drift. Default: 0.05 at H=1, 0.01 at H>1.")
     parser.add_argument("--flowcf_lambda_val", type=float, default=None,
                         help="FlowCF lambda_val of Step 1 (default 2.0).")
+    # Ablation / sensitivity (Appendix C.4, C.5); see main.py. Defaults = the paper.
+    parser.add_argument("--flowcf_steps", type=str, default=None,
+                        choices=["dense", "frozen", "full"])
+    parser.add_argument("--flowcf_pairing", type=str, default=None, choices=["knn", "random"])
+    parser.add_argument("--flowcf_k", type=int, default=None)
+    parser.add_argument("--flowcf_lambda_sparse", type=float, default=None)
+    parser.add_argument("--flowcf_lambda_prox", type=float, default=None)
+    parser.add_argument("--flowcf_tag", type=str, default="",
+                        help="Results subfolder for a non-default FlowCF configuration.")
+    parser.add_argument("--nice_scorer", type=str, default=None,
+                        choices=["blackbox", "surrogate"],
+                        help="NICE scored by the black box (published, default) or by "
+                             "FlowCF's surrogate (label-only, Appendix C.3).")
+    parser.add_argument("--nice_optimization", type=str, default=None,
+                        choices=["sparsity", "proximity", "none"])
     args = parser.parse_args()
 
     methods = [m.strip() for m in args.methods.split(",")] if args.methods else list(DEFAULT_ORDER)
@@ -118,8 +146,8 @@ def main():
 
     rows = []
     for method in methods:
-        csv = os.path.join(results_dir(args.save_path, args.dataname, method, args.num_samples),
-                           "results.csv")
+        csv = os.path.join(results_dir(args.save_path, args.dataname, method, args.num_samples,
+                                       _method_args(args)), "results.csv")
         if os.path.exists(csv):
             row = pd.read_csv(csv, index_col=0).iloc[0].to_dict()
             row["method"] = method

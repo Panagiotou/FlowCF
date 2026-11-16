@@ -210,8 +210,8 @@ def _surrogate_input(cf_cont, cf_cat_soft, cont_mu, cont_sd):
 
 
 def _validity_loss(prob, tau_logit):
-    """L_val of Eq. 2: hinge on the surrogate logit, flat once the CF is past the
-    target margin, so nothing pushes it deeper into the target class."""
+    """Smooth validity hinge of Steps 2 and 3, softplus(tau_logit - logit), on the
+    surrogate logit of the gated counterfactual."""
     lg = torch.log(prob + 1e-8) - torch.log(1 - prob + 1e-8)
     return F.softplus(tau_logit - lg).mean()
 
@@ -273,6 +273,15 @@ def build_knn_pairs(X0_raw: np.ndarray, X1_raw: np.ndarray, col_spec: list,
     return X0_raw[np.concatenate(all_i)], X1_raw[np.concatenate(all_j)]
 
 
+def build_random_pairs(X0_raw: np.ndarray, X1_raw: np.ndarray, K: int = 10, seed: int = 42):
+    """Ablation (Appendix C.4): pair each factual with K uniformly random target-class
+    instances instead of its K nearest neighbours."""
+    rng = np.random.RandomState(seed)
+    i = np.repeat(np.arange(len(X0_raw)), K)
+    j = rng.randint(0, len(X1_raw), size=len(X0_raw) * K)
+    return X0_raw[i], X1_raw[j]
+
+
 # ── Surrogate ─────────────────────────────────────────────────────────────────
 
 def train_surrogate(X0_raw, X1_raw, col_spec, cont_mu, cont_sd,
@@ -314,8 +323,9 @@ def train_transport(model: MixedFlowModel, X0_pairs, X1_pairs, col_spec,
     """Train F_theta with L_flow of Eq. 2.
 
     Squared error on the numerical velocity along the straight interpolant, plus
-    cross-entropy on the categorical endpoint, plus the validity hinge evaluated on
-    the one-step endpoint x + v(x, 0).
+    cross-entropy on the categorical endpoint, plus the validity hinge
+    relu(tau_logit - logit S(x + v(x, 0))) on the one-step endpoint, which stops
+    penalising a counterfactual once it reaches the target margin.
     """
     X0c, X0k_oh, _ = encode_features(X0_pairs, col_spec)
     X1c, X1k_oh, X1k_int = encode_features(X1_pairs, col_spec)
@@ -336,22 +346,24 @@ def train_transport(model: MixedFlowModel, X0_pairs, X1_pairs, col_spec,
         t = torch.rand(len(idx), 1, device=DEVICE)
         v_cont, logits_cat = model((1 - t) * b0c + t * b1c, (1 - t) * b0k + t * b1k, t)
 
-        loss = torch.zeros(1, device=DEVICE)
+        loss_cont = torch.zeros(1, device=DEVICE)
         if v_cont is not None:
-            loss = loss + ((v_cont - (b1c - b0c)) ** 2).sum(dim=1).mean()
+            loss_cont = ((v_cont - (b1c - b0c)) ** 2).sum(dim=1).mean()
+        loss_cat = torch.zeros(1, device=DEVICE)
         for j, logit in enumerate(logits_cat):
-            loss = loss + lambda_cat * F.cross_entropy(logit, b1k_int[:, j])
+            loss_cat = loss_cat + lambda_cat * F.cross_entropy(logit, b1k_int[:, j])
+        loss = loss_cont + loss_cat
 
-        # Validity of the one-step endpoint, through the frozen surrogate.
-        # Skipped entirely when it carries no weight, so that the lambda_val = 0
-        # ablation runs without a surrogate.
+        # Validity hinge of the one-step endpoint, through the frozen surrogate.
+        # Skipped entirely when it carries no weight (the lambda_val = 0 ablation).
         if lambda_val > 0 and surrogate is not None:
             v0, logits0 = model(b0c, b0k, torch.zeros(len(idx), 1, device=DEVICE))
             cf_cont = (b0c + v0) if v0 is not None else b0c
             cf_soft = (torch.cat([F.softmax(l, dim=1) for l in logits0], dim=1)
                        if logits0 else torch.zeros(len(idx), 0, device=DEVICE))
             prob = surrogate(_surrogate_input(cf_cont, cf_soft, cont_mu, cont_sd))
-            loss = loss + lambda_val * _validity_loss(prob, tau_logit)
+            lg = torch.log(prob + 1e-8) - torch.log(1 - prob + 1e-8)
+            loss = loss + lambda_val * F.relu(tau_logit - lg).mean()
 
         opt.zero_grad(); loss.backward(); opt.step()
 
@@ -508,7 +520,11 @@ def generate(model: MixedFlowModel, gate: GateNet, X0_raw, col_spec,
     x0k = torch.tensor(X0k_oh, dtype=torch.float32, device=DEVICE)
 
     v_cont, logits = model(x0c, x0k, torch.zeros(len(x0c), 1, device=DEVICE))
-    mask = (torch.sigmoid(gate(x0c, x0k) / temp) > 0.5).float()
+    if gate is None:
+        # Step-1-only ablation (Appendix C.4): every feature open.
+        mask = torch.ones(len(x0c), len(col_spec), device=DEVICE)
+    else:
+        mask = (torch.sigmoid(gate(x0c, x0k) / temp) > 0.5).float()
     imm = immutable_mask if immutable_mask is not None else getattr(gate, "_immutable", None)
     if imm is not None:
         mask = mask * torch.tensor(1.0 - np.asarray(imm, np.float32), device=DEVICE)

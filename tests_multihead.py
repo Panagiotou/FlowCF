@@ -1,6 +1,6 @@
 """Unit tests for the multi-head transport extension.
 
-    ~/anaconda3/envs/tabcf/bin/python tests_multihead.py
+    python tests_multihead.py
 
 Covers the contract the rest of the study depends on: H=1 must be the published
 model, shapes must carry a head axis, winner-takes-all must assign the head it says

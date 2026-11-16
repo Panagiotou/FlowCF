@@ -6,7 +6,8 @@ cfs.csv / original_test_samples.csv that evaluate.py reads.
 
 The flow only ever sees the black box's binary predictions on the training rows;
 the black box itself is called just to label those rows, to pick the factuals, and
-to score the finished counterfactuals for the validity metric.
+to score the finished counterfactuals for the validity metric (and, for the
+surrogate-fidelity report of Appendix C.6 only, on held-out training rows).
 
 Hyperparameters below are the single configuration used for every dataset
 (paper Section 4.1).
@@ -24,14 +25,16 @@ from sklearn.preprocessing import OrdinalEncoder
 
 import dice_ml
 
-from black_box import BBMLPCLF
+from black_box import BBMLPCLF, blackbox_path
 from utils_train import preprocess
 
 from flowcf import (
     DEVICE,
     MixedFlowModel,
+    _surrogate_input,
     build_immutable_mask,
     build_knn_pairs,
+    build_random_pairs,
     continuous_scaler,
     encode_features,
     generate,
@@ -62,14 +65,14 @@ LAMBDA_CAT = 1.0
 LAMBDA_VAL = 2.0
 LAMBDA_SPARSE = 0.3
 LAMBDA_PROX = 0.375
-LAMBDA_DRIFT = 0.05      # lambda_drift for H = 1 (the published single-head model)
+LAMBDA_DRIFT = 0.05      # lambda_drift for H = 1 (the single-head ablation)
 GATE_TEMP = 0.2          # T of Eq. 3 (annealed from 2.0 to this value)
 
 # ── Multi-head (Section 3.1, winner-takes-all) ────────────────────────────────
-# H = 1 reproduces the published single-head FlowCF exactly. H = 8 is the adopted
-# multi-head configuration; it also lowers lambda_drift, because the heads need more
-# freedom to separate in Step 3 than a single transport does.
-HEADS = 1
+# H = 8 is the paper's configuration. It uses a smaller lambda_drift than a single
+# head, because the heads need more freedom to separate in Step 3 than a single
+# transport does. H = 1 is the single-head model of the ablation (Table 10).
+HEADS = 8
 LAMBDA_DRIFT_MULTIHEAD = 0.01
 VAL_MODE = "all"         # Step-1 validity hinge: "all" heads (the mean of Eq. 2's
                          # second term) or only the WTA-"assigned" head
@@ -82,6 +85,26 @@ LR_FLOW_JOINT = 5e-4
 EPOCHS_SURROGATE, EPOCHS_STEP1, EPOCHS_STEP2, EPOCHS_STEP3 = 3000, 3000, 2500, 1500
 VAL_FRAC = 0.1           # train rows held out of the surrogate fit, to report its
                          # agreement with the black box (the test set is never used)
+BAND = 0.1               # "near the decision boundary": |p_black_box - 0.5| < BAND
+
+
+def surrogate_fidelity(surrogate, X_val, y_val, bb_prob_val, col_spec, cont_mu, cont_sd,
+                       band=BAND):
+    """Agreement of the surrogate with the black box on held-out TRAIN rows (Appendix
+    C.6), overall and near the decision boundary. The test set is never used."""
+    Xc, Xk, _ = encode_features(X_val, col_spec)
+    with torch.no_grad():
+        pred = surrogate(_surrogate_input(
+            torch.tensor(Xc, dtype=torch.float32, device=DEVICE),
+            torch.tensor(Xk, dtype=torch.float32, device=DEVICE), cont_mu, cont_sd)) > 0.5
+    agree = pred.long().cpu().numpy().ravel() == y_val
+    near = np.abs(bb_prob_val - 0.5) < band
+    return {
+        "surr_fid_overall": round(float(agree.mean()), 4),
+        "surr_fid_near_boundary": round(float(agree[near].mean()), 4) if near.any() else None,
+        "n_val": int(len(X_val)),
+        "n_val_near_boundary": int(near.sum()),
+    }
 
 
 def _build_col_spec(feat_cols, num_cols, cat_cols, ord_enc):
@@ -116,11 +139,20 @@ def main(args):
     # CLI overrides; the module constants above are the defaults.
     seed = int(getattr(args, "seed", SEED) or SEED)
     heads = int(getattr(args, "flowcf_heads", HEADS) or HEADS)
-    lambda_val = float(getattr(args, "flowcf_lambda_val", None) or LAMBDA_VAL)
-    anchor = getattr(args, "flowcf_anchor", None)
-    if anchor is None:
-        anchor = LAMBDA_DRIFT_MULTIHEAD if heads > 1 else LAMBDA_DRIFT
-    anchor = float(anchor)
+    def _opt(name, default):
+        value = getattr(args, name, None)
+        return default if value is None else value
+
+    lambda_val = float(_opt("flowcf_lambda_val", LAMBDA_VAL))
+    anchor = float(_opt("flowcf_anchor",
+                        LAMBDA_DRIFT_MULTIHEAD if heads > 1 else LAMBDA_DRIFT))
+    # Ablation and sensitivity (Appendix C.4, C.5); the defaults are the paper's model.
+    steps = _opt("flowcf_steps", "full")
+    pairing = _opt("flowcf_pairing", "knn")
+    k_knn = int(_opt("flowcf_k", K_KNN))
+    lambda_sparse = float(_opt("flowcf_lambda_sparse", LAMBDA_SPARSE))
+    lambda_prox = float(_opt("flowcf_lambda_prox", LAMBDA_PROX if heads == 1 else W_MOVE))
+    tag = getattr(args, "flowcf_tag", "") or ""
 
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -137,7 +169,7 @@ def main(args):
     num_cols = [full_cols[i] for i in info["num_col_idx"]]
     cat_cols = [full_cols[i] for i in info["cat_col_idx"]]
 
-    save_path = os.path.join(args.save_path, dataname, "FlowCF",
+    save_path = os.path.join(args.save_path, dataname, "FlowCF", tag,
                              f"{num_samples}_samples" if num_samples > 0 else "all_samples")
     os.makedirs(save_path, exist_ok=True)
 
@@ -145,7 +177,7 @@ def main(args):
     X_num_cat_ohe, _, _, _, _ = preprocess(
         data_dir, task_type=info["task_type"], cat_encoding="one-hot", num_encoding="minmax")
     black_box = BBMLPCLF(X_num_cat_ohe[0].shape[-1]).to(device)
-    black_box.load_state_dict(torch.load(f"{data_dir}/black_box_mlp.pkl"))
+    black_box.load_state_dict(torch.load(blackbox_path(data_dir, seed)))
     for p in black_box.parameters():
         p.requires_grad = False
     black_box.eval()
@@ -203,15 +235,21 @@ def main(args):
         X0_fit, X1_fit, col_spec, cont_mu, cont_sd, n_epochs=EPOCHS_SURROGATE,
         batch_size=BATCH_SIZE, lr=LR, hidden=SURROGATE_HIDDEN, n_layers=SURROGATE_LAYERS)
 
-    Xc, Xk, _ = encode_features(X_train[val_idx], col_spec)
-    xc = ((torch.tensor(Xc, device=DEVICE) - cont_mu) / cont_sd
-          if Xc.shape[1] else torch.zeros(len(val_idx), 0, device=DEVICE))
-    with torch.no_grad():
-        held_out = (surrogate(torch.cat([xc, torch.tensor(Xk, device=DEVICE)], 1)) > 0.5)
-    print(f"  surrogate agreement on held-out train rows: "
-          f"{(held_out.long().cpu().numpy() == y_train[val_idx]).mean():.4f}")
+    # Surrogate fidelity (Appendix C.6): agreement with the black box on the held-out
+    # train rows, overall and near the decision boundary.
+    bb_prob_val = dice_model.get_output(train_df[feat_cols].iloc[val_idx])[:, target_class_index]
+    fidelity = surrogate_fidelity(surrogate, X_train[val_idx], y_train[val_idx], bb_prob_val,
+                                  col_spec, cont_mu, cont_sd)
+    print(f"  surrogate agreement on held-out train rows: {fidelity['surr_fid_overall']:.4f}"
+          f" (near the boundary: {fidelity['surr_fid_near_boundary']},"
+          f" n={fidelity['n_val_near_boundary']})")
 
-    X0_pairs, X1_pairs = build_knn_pairs(X0_train, X1_train, col_spec, K=K_KNN)
+    if pairing == "random":
+        X0_pairs, X1_pairs = build_random_pairs(X0_train, X1_train, K=k_knn, seed=seed)
+    else:
+        X0_pairs, X1_pairs = build_knn_pairs(X0_train, X1_train, col_spec, K=k_knn)
+    print(f"  pairing={pairing} K={k_knn} steps={steps} lambda_sparse={lambda_sparse} "
+          f"lambda_prox={lambda_prox} lambda_val={lambda_val} lambda_drift={anchor}")
 
     model = MixedFlowModel(col_spec, hidden_dim=FLOW_HIDDEN, n_layers=FLOW_LAYERS,
                            num_heads=heads).to(DEVICE)
@@ -226,17 +264,19 @@ def main(args):
             lambda_cat=LAMBDA_CAT, aux=surrogate, cont_mu=cont_mu, cont_sd=cont_sd,
             lambda_val=lambda_val, tau_conf=TAU_STEP1, val_mode=VAL_MODE)
 
-        gate = train_head_gate(
-            model, surrogate, X0_train, col_spec, cont_mu, cont_sd,
-            tau_conf=TAU_GATE, beta=LAMBDA_SPARSE, n_epochs=EPOCHS_STEP2,
-            batch_size=BATCH_SIZE, lr=LR, temp1=GATE_TEMP,
-            immutable_mask=immutable_mask, w_move=W_MOVE, head_mode="all")
-
-        model, gate, _ = train_joint_multihead(
-            model, gate, surrogate, X0_train, col_spec, cont_mu, cont_sd,
-            lam_anchor=anchor, tau_conf=TAU_GATE, beta=LAMBDA_SPARSE,
-            w_prox=0.0, w_move=W_MOVE, lr_flow=LR_FLOW_JOINT, epochs=EPOCHS_STEP3,
-            batch_size=BATCH_SIZE, temp1=GATE_TEMP, immutable_mask=immutable_mask)
+        gate = None                                   # steps == "dense": Step 1 only
+        if steps != "dense":
+            gate = train_head_gate(
+                model, surrogate, X0_train, col_spec, cont_mu, cont_sd,
+                tau_conf=TAU_GATE, beta=lambda_sparse, n_epochs=EPOCHS_STEP2,
+                batch_size=BATCH_SIZE, lr=LR, temp1=GATE_TEMP,
+                immutable_mask=immutable_mask, w_move=lambda_prox, head_mode="all")
+        if steps == "full":
+            model, gate, _ = train_joint_multihead(
+                model, gate, surrogate, X0_train, col_spec, cont_mu, cont_sd,
+                lam_anchor=anchor, tau_conf=TAU_GATE, beta=lambda_sparse,
+                w_prox=0.0, w_move=lambda_prox, lr_flow=LR_FLOW_JOINT, epochs=EPOCHS_STEP3,
+                batch_size=BATCH_SIZE, temp1=GATE_TEMP, immutable_mask=immutable_mask)
 
         # All H gated candidates, then pick ONE with the frozen surrogate. The black
         # box is never called here -- that is the access property FlowCF claims over
@@ -257,15 +297,19 @@ def main(args):
                         n_epochs=EPOCHS_STEP1, batch_size=BATCH_SIZE, lr=LR,
                         lambda_cat=LAMBDA_CAT, lambda_val=lambda_val, tau_conf=TAU_STEP1)
 
-        gate = train_gate(model, surrogate, X0_train, col_spec, cont_mu, cont_sd,
-                          lambda_sparse=LAMBDA_SPARSE, lambda_prox=LAMBDA_PROX,
-                          tau_conf=TAU_GATE, n_epochs=EPOCHS_STEP2, batch_size=BATCH_SIZE,
-                          lr=LR, temp1=GATE_TEMP, immutable_mask=immutable_mask)
-
-        model = train_joint(model, gate, surrogate, X0_train, col_spec, cont_mu, cont_sd,
-                            lambda_prox=LAMBDA_PROX, lambda_drift=anchor,
-                            tau_conf=TAU_GATE, n_epochs=EPOCHS_STEP3, batch_size=BATCH_SIZE,
-                            lr=LR_FLOW_JOINT, temp1=GATE_TEMP, immutable_mask=immutable_mask)
+        gate = None                                   # steps == "dense": Step 1 only
+        if steps != "dense":
+            gate = train_gate(model, surrogate, X0_train, col_spec, cont_mu, cont_sd,
+                              lambda_sparse=lambda_sparse, lambda_prox=lambda_prox,
+                              tau_conf=TAU_GATE, n_epochs=EPOCHS_STEP2,
+                              batch_size=BATCH_SIZE, lr=LR, temp1=GATE_TEMP,
+                              immutable_mask=immutable_mask)
+        if steps == "full":
+            model = train_joint(model, gate, surrogate, X0_train, col_spec, cont_mu, cont_sd,
+                                lambda_prox=lambda_prox, lambda_drift=anchor,
+                                tau_conf=TAU_GATE, n_epochs=EPOCHS_STEP3,
+                                batch_size=BATCH_SIZE, lr=LR_FLOW_JOINT, temp1=GATE_TEMP,
+                                immutable_mask=immutable_mask)
 
         cf_cont, cf_int = generate(model, gate, X0_test, col_spec, temp=GATE_TEMP,
                                    immutable_mask=immutable_mask)
@@ -291,6 +335,28 @@ def main(args):
     factuals_out = factuals.copy()
     factuals_out["id"] = list(range(len(factuals)))
     factuals_out[cols].to_csv(os.path.join(save_path, "original_test_samples.csv"), index=False)
+
+    # Surrogate vs. black box on the returned counterfactuals (Appendix C.6).
+    oh = [np.eye(c["n_cats"], dtype=np.float32)[cf_int[:, j]]
+          for j, c in enumerate(c for c in col_spec if c["type"] == "categorical")]
+    cf_oh = np.concatenate(oh, axis=1) if oh else np.zeros((len(cf_cont), 0), np.float32)
+    with torch.no_grad():
+        surr_p = surrogate(_surrogate_input(
+            torch.tensor(cf_cont, dtype=torch.float32, device=DEVICE),
+            torch.tensor(cf_oh, device=DEVICE), cont_mu, cont_sd)).cpu().numpy().ravel()
+    bb_valid = cf_df["target_prob"].to_numpy() > 0.5
+    run_config = {
+        "seed": seed, "heads": heads, "steps": steps, "pairing": pairing, "K": k_knn,
+        "lambda_val": lambda_val, "lambda_sparse": lambda_sparse,
+        "lambda_prox": lambda_prox, "lambda_drift": anchor,
+        **fidelity,
+        "validity_surrogate": round(float((surr_p > 0.5).mean()), 4),
+        "validity_black_box": round(float(bb_valid.mean()), 4),
+        "agree_surr_bb_cf": round(float(((surr_p > 0.5) == bb_valid).mean()), 4),
+        "runtime_s": round(time.time() - start, 1),
+    }
+    with open(os.path.join(save_path, "run_config.json"), "w") as f:
+        json.dump(run_config, f, indent=2)
 
     print(f"Time: {time.time() - start:.1f}s")
     print(f"Saved counterfactuals to {save_path}")

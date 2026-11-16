@@ -34,12 +34,31 @@ METHOD_FOLDERS = {
     "dice": "DiCE",
     "revise": "Revise",
     "cchvae": "CCHVAE",
+    "nice": "NICE",
 }
 
 
-def results_dir(save_path, dataname, method, num_samples):
+def method_folder(method, args=None):
+    """Result folder of a method; non-default configurations get a subfolder.
+
+    FlowCF/<flowcf_tag>/ for an ablation or sensitivity run, and
+    NICE/<optimization>_<scorer>/ for any NICE other than the published one
+    (e.g. NICE/sparsity_surrogate/, the label-only variant of Appendix C.3).
+    """
+    folder = METHOD_FOLDERS[method]
+    if method == "flowcf" and getattr(args, "flowcf_tag", ""):
+        folder = os.path.join(folder, args.flowcf_tag)
+    if method == "nice":
+        opt = getattr(args, "nice_optimization", "sparsity")
+        scorer = getattr(args, "nice_scorer", "blackbox")
+        if (opt, scorer) != ("sparsity", "blackbox"):
+            folder = os.path.join(folder, f"{opt}_{scorer}")
+    return folder
+
+
+def results_dir(save_path, dataname, method, num_samples, args=None):
     leaf = f"{num_samples}_samples" if num_samples > 0 else "all_samples"
-    return os.path.join(save_path, dataname, METHOD_FOLDERS[method], leaf)
+    return os.path.join(save_path, dataname, method_folder(method, args), leaf)
 
 
 def l0_fraction(a, b):
@@ -47,7 +66,7 @@ def l0_fraction(a, b):
 
 
 def main(args):
-    save_path = results_dir(args.save_path, args.dataname, args.method, args.num_samples)
+    save_path = results_dir(args.save_path, args.dataname, args.method, args.num_samples, args)
     data_dir = f"data/{args.dataname}"
 
     with open(f"{data_dir}/info.json") as f:

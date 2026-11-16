@@ -4,8 +4,12 @@ A single MLP with 1000 hidden units, trained on the one-hot + min-max encoded
 features, one per dataset. It is method-agnostic infrastructure: all baselines and
 FlowCF load the same checkpoint, so their metrics are directly comparable.
 
-    python main.py --dataname <name> --method blackbox --mode train
-    -> data/<name>/black_box_mlp.pkl
+    python main.py --dataname <name> --method blackbox --mode train [--seed S]
+    -> data/<name>/black_box_mlp.pkl            (seed 42)
+    -> data/<name>/black_box_mlp_seed<S>.pkl    (any other seed)
+
+Each seed trains its own black box, so a multi-seed run (paper: seeds 42, 43, 44)
+also varies the model being explained.
 """
 
 import json
@@ -20,6 +24,7 @@ from tqdm import tqdm
 
 from utils_train import preprocess, TabularDataset
 
+DEFAULT_SEED = 42
 HIDDEN_SIZE = 1000
 EPOCHS = 100
 BATCH_SIZE = 4096
@@ -39,9 +44,16 @@ class BBMLPCLF(nn.Module):
         return x if self.return_logits else torch.sigmoid(x)
 
 
+def blackbox_path(data_dir, seed=None):
+    """Checkpoint of the black box for this seed; every method loads it from here."""
+    suffix = '' if seed is None or seed == DEFAULT_SEED else f'_seed{seed}'
+    return f'{data_dir}/black_box_mlp{suffix}.pkl'
+
+
 def main(args):
     data_dir = f'data/{args.dataname}'
-    model_filename = f'{data_dir}/black_box_mlp.pkl'
+    seed = getattr(args, 'seed', DEFAULT_SEED)
+    model_filename = blackbox_path(data_dir, seed)
     if os.path.isfile(model_filename):
         print(f"Black box already trained: {model_filename}")
         return
@@ -58,7 +70,7 @@ def main(args):
                                      batch_size=BATCH_SIZE, shuffle=True, num_workers=4)
     train_loader, test_loader = loader(X_train, y_train), loader(X_test, y_test)
 
-    torch.manual_seed(42)
+    torch.manual_seed(seed)
     clf = BBMLPCLF(X_train.shape[-1], return_logits=True)
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(clf.parameters(), lr=0.001)

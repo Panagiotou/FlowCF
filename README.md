@@ -119,7 +119,7 @@ Run from the repository root, on the `counterfactual_results/seed<s>/` layout ab
 | `analysis/tables.py` | Tables 3, 4, 9, 10, 11: main metrics per dataset and on average (`--methods` selects the result folders) |
 | `analysis/extra_metrics.py` | Tables 5, 7, 8: numerical sparsity under a tolerance and at the data precision, displacement of the changed features, total sparsity, Gower distance |
 | `analysis/surrogate.py` | Table 12: agreement of the surrogate with the black box, on held-out training rows and on the counterfactuals |
-| `analysis/rir.py` | Table 13: recourse invalidation rate (Pawelczyk et al., 2022), three noise variants |
+| `analysis/rir.py` | Table 13: recourse invalidation rate (Pawelczyk et al., ICLR 2023), three noise variants |
 
 Means and standard deviations follow the paper: per dataset over seeds, and the
 "Mean" row averages the per-dataset values.

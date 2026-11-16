@@ -1,4 +1,4 @@
-"""Recourse invalidation rate (Appendix C.7, Table 13), Pawelczyk et al. (2022):
+"""Recourse invalidation rate (Appendix C.7, Table 13), Pawelczyk et al. (ICLR 2023):
 
     IR(x') = E_eps[ h(x') - h(x' + eps) ],   eps ~ N(0, sigma^2 I),  sigma^2 = 0.01,
 
